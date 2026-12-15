@@ -259,9 +259,10 @@ def platan(mpn,qty,pages):
     rows=b.select('td.w-35 a.link')
     cards=[]
     for a in rows:
-        name=a.get_text(strip=True).split(',')[0].strip()
-        if name.casefold()!=mpn.casefold():
+        title=' '.join(a.get_text(strip=True).split())
+        if product_heading(title,mpn) is None:
             continue
+        name=title[:len(mpn)]
         row=a.find_parent('tr')
         cells=row.find_all('td',recursive=False)
         rec=dict(part=name,brand=clean(cells[0].select_one('small.text-muted')),url=urljoin(PL,a['href']))
@@ -341,7 +342,7 @@ def promelec(mpn,qty,pages):
     for link in links:
         if clean(link).casefold()==mpn.casefold():note_picture(mpn,link)
     targets={urljoin(PR,a['href']):None for a in links if clean(a).casefold()==mpn.casefold()}
-    if '/product/' in urlsplit(current).path and clean(b.select_one('h1')).split(',')[0].strip().casefold()==mpn.casefold():
+    if '/product/' in urlsplit(current).path and product_heading(clean(b.select_one('h1')),mpn) is not None:
         targets[current]=b
         links=[current]
     cards=[]
@@ -782,11 +783,19 @@ def quick_alternatives(results,names,folder,refresh=False,progress=None):
     return stats
 
 
+def product_heading(title,mpn):
+    """Match the entire model before the comma introducing the description."""
+    if not mpn or title[:len(mpn)].casefold()!=mpn.casefold():return None
+    tail=title[len(mpn):].lstrip()
+    if not tail:return ''
+    if tail.startswith(',') and (len(tail)==1 or not tail[1].isdigit()):
+        return tail[1:].strip()
+    return None
+
 def crossrefs(doc,rec,mpn):
-    title=clean(doc.select_one('h1'))
-    if title.split(',')[0].strip().casefold()!=mpn.casefold():
-        return
-    rec['description']=title.partition(',')[2].strip()
+    description=product_heading(clean(doc.select_one('h1')),mpn)
+    if description is None:return
+    rec['description']=description
     rec['crossrefs']=[]
     for a in doc.select('#blockanalogs a.product-preview__title[title]'):
         row=a.find_parent(class_='table-list__item')

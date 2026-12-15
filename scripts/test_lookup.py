@@ -23,6 +23,21 @@ def row(m,price,alt=None,cost=0,v=A):
     return r
 
 class TestPurchasing(unittest.TestCase):
+    def test_platan_decimal_comma(self):
+        from unittest.mock import patch
+        code='AX 2,5/ 3-7,50'
+        page=f'<table><tr><td class="w-35"><a class="link" href="/p">{code}, terminal</a></td><td></td><td>Под заказ</td></tr></table>'
+        with patch.object(l,'client',return_value=lambda url:(page,)):
+            self.assertEqual(l.platan(code,1,1)['cards'][0]['part'],code)
+            self.assertEqual(l.platan('AX 2',1,1)['cards'],[])
+
+    def test_exact_model_before_description(self):
+        code='AX 2,5/ 3-7,50'
+        self.assertEqual(l.product_heading(code+', terminal',code),'terminal')
+        self.assertEqual(l.product_heading(code,code),'')
+        self.assertIsNone(l.product_heading(code,'AX 2'))
+        self.assertIsNone(l.product_heading(code+'B',code))
+
     def test_minimum_and_shipping(self):
         rows=[row('A1',80,'A2',40,B),row('B1',90,'B2',60,B)]
         def scenario(fee):

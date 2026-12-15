@@ -38,12 +38,16 @@ def _key(x):
     return re.sub(r'[\W_]+','',x.casefold())
 FIELDS['mpn']+=('mfr part number','mfr part no','mfr pn','part no','manufacturer part','manufacturers part number','код заказа')
 FIELDS['refs']+=('references','reference(s)','обозначения','поз. обозначения','поз. обозн.','поз. обозн','обозначение компонента')
-FIELDS['per']+=('кол.','количество шт.','шт.')
+FIELDS['per']+=('кол.','количество шт.','шт.','на один стенд','на стенд','на 1 стенд','на одно изделие','на изделие','на 1 изделие','на один стенд, шт.','на стенд, шт.','на 1 стенд, шт.',
+                'на одно изделие, шт.','на изделие, шт.','на одно устройство, шт.','на одну плату, шт.',
+                'на 1 изделие, шт.','на 1 плату, шт.','на устройство, шт.','на плату, шт.','количество на плату, шт.','количество на изделие','qty per assembly','per assembly','qty per pcb','qty per unit')
+FIELDS['description']=('описание lcsc','lcsc description')
+FIELDS['accessories']=('разъёмы кабелей','разъемы кабелей','кабельные разъёмы','cable connectors')
 HEADERS = {_key(s):k for k,values in FIELDS.items() for s in values}
 def _header(names):
     return (('mpn' in names or 'lcsc' in names) and ('per' in names or 'refs' in names)) or ('value' in names and 'refs' in names)
 CALC = {'C':'Позиция','E':'Количество','H':'Наименование','S':'Наименование','T':'Количество'}
-MPN = re.compile(r'(?=.*[0-9])[\w./+,\[\]()#@-]{2,100}')
+MPN = recognition.MODEL
 
 
 def _xml(z, name):
@@ -136,7 +140,7 @@ def _xlsx(path):
 def _csv(path):
     raw = path.read_bytes()
     try:
-        text = raw.decode('utf-8-sig')
+        text = raw.decode('utf-16') if raw.startswith((b'\xff\xfe',b'\xfe\xff')) else raw.decode('utf-8-sig')
     except UnicodeDecodeError:
         text = raw.decode('cp1251')
     if '\x00' in text:
@@ -204,6 +208,12 @@ def _table(sheets):
                 if i>30:
                     continue
                 names=[(HEADERS.get(_key(v)),k) for k,v in values.items() if _key(v) in HEADERS]
+                # A per-unit column is more specific than an unqualified quantity.
+                amounts=[c for k,c in names if k=='per']
+                if len(amounts)>1:
+                    specific=[c for c in amounts if re.search(r'(?i)\b(?:per|на)\b',values[c].replace('_',' '))]
+                    if len(specific)==1:
+                        names=[(k,c) for k,c in names if k!='per' or c==specific[0]]
                 cols=dict(names)
                 if _header(cols):
                     # Preserve both LCSC and JLCPCB fields for conflict checks.
@@ -211,6 +221,17 @@ def _table(sheets):
                         cols.update({f'lcsc_{j}':c for j,(k,c) in enumerate(names) if k=='lcsc' and c!=cols['lcsc']})
                     if len(cols)!=len(names):
                         raise ValueError(f'Лист {name} содержит повторяющиеся поля BOM')
+                    # Assembly summaries use separate reference columns for sub-boards.
+                    # Never interpret inventory, order quantities or MOQ as consumption.
+                    if 'refs' not in cols and 'per' in cols:
+                        for col,title in values.items():
+                            if col in cols.values():continue
+                            title=' '.join(title.split())
+                            if re.fullmatch(r'(?i)(?:плата|board|pcb) [\w.-]+|[\w.-]+ (?:плата|board|pcb)',title):
+                                key='board:'+re.sub(r'(?i)^(плата|board|pcb) | (плата|board|pcb)$','',title).upper()
+                                if not key[6:7].isalnum():continue
+                                if key in cols:raise ValueError(f'Лист {name} содержит повторяющиеся обозначения плат')
+                                cols[key]=col
                     header=i
                     break
             else:
@@ -223,6 +244,45 @@ def _table(sheets):
     return found
 
 
+FOOTPRINT_ISSUE='Один артикул указан с разными посадочными местами'
+
+def _requirements(info):
+    """Compare only understood ratings. Unparsed constraints must match verbatim."""
+    kind=info['family']
+    parsed=recognition.number(kind,info['value'],with_tail=True) if kind in ('R','C','L') else None
+    if parsed is None:return None
+    val,tail=parsed
+    text=(tail+' '+info['attrs']).replace(',','.').upper().replace('ВТ','W').replace('В','V')
+    fields={'nominal':val}
+    for key,pattern in (('voltage',r'(\d+(?:\.\d+)?)\s*V\b'),('tol',r'(\d+(?:\.\d+)?)\s*%'),
+                        ('power',r'(\d+(?:\.\d+)?)\s*W\b'),('dielectric',r'\b(X[567][RS]|C0G|NP0|Y5V)\b')):
+        m=re.search(pattern,text)
+        if m:
+            fields[key]=m[1]
+            text=text[:m.start()]+' '+text[m.end():]
+    fields['other']=' '.join(text.strip(' /;±').split())
+    return fields
+
+def _same_code(group):
+    return bool(group[0].get('lcsc')) and all(x.get('lcsc')==group[0]['lcsc'] for x in group)
+
+def _equivalent_values(infos):
+    if len({(x['value'],x['attrs']) for x in infos})==1:return True
+    if len({x['family'] for x in infos})!=1:return False
+    if not all(x['mode']=='mpn' and x['part'] for x in infos):return False
+    same_code=_same_code(infos)
+    if infos[0]['family'] in ('J','SW') and same_code:
+        # Simple functional labels can differ. Keep conflicting ratings visible.
+        ratings={x['value'] for x in infos if not re.fullmatch(r'[\w .-]*',x['value']) or re.search(r'\d',x['value'])}
+        return len(ratings)<=1 and len({x['attrs'] for x in infos})==1
+    facts={}
+    for info in infos:
+        item=_requirements(info)
+        if not item or (facts and not same_code and facts!=item):return False
+        if any(k in facts and facts[k]!=v for k,v in item.items()):return False
+        facts.update(item)
+    return True
+
 def _read(path,choices=None):
     if path.suffix.lower() not in ('.csv','.xlsx') or not 0<path.stat().st_size<=LIMIT:
         raise ValueError('Нужен непустой CSV или XLSX размером до 8 МБ')
@@ -230,6 +290,10 @@ def _read(path,choices=None):
     legacy = cols is None
     boards = _integer(rows.get(4,{}).get('Q',''),'Q4') if legacy else 1
     grouped, seen, skipped = {}, {}, []
+    variants={}
+    footprints={}
+    ref_fields={k[6:]:rows[header][v] for k,v in (cols or {}).items() if k.startswith('board:')}
+    quantity_header=rows[header][cols['per']] if cols and 'per' in cols else ''
     ref_count=0
     for n,r in sorted(rows.items()):
         if n<=header or not r:
@@ -268,8 +332,13 @@ def _read(path,choices=None):
         for v in vals.values():
             _text(v,n)
         refs=_refs(vals.get('refs',''),n)
+        for label in ref_fields:
+            refs.extend(label+':'+ref for ref in _refs(vals.get('board:'+label,''),n))
+        if len(refs)>5000:raise ValueError(f'Строка {n} — слишком много обозначений')
         info=None
         part = vals.get('mpn','')
+        if not legacy and part and not isinstance(part,_Number):
+            part=vals['mpn']=recognition.model_text(part)
         dedicated=[v for k,v in vals.items() if k.startswith('lcsc') and v not in ('','~','-','?')]
         codes={lcsc_resolver.normalize(v,numeric=True) for v in dedicated}
         if '' in codes:
@@ -284,7 +353,9 @@ def _read(path,choices=None):
                     vals['mpn']=part=''
         conflict=len(codes)>1
         if conflict:issues.append('Несовпадающие коды LCSC и JLCPCB')
-        if not legacy and ('value' in vals or dedicated or codes):
+        uncertain=not legacy and part and not isinstance(part,_Number) and not MPN.fullmatch(part)
+        if not legacy and ('value' in vals or dedicated or codes or uncertain
+                or (part and any(k in vals for k in ('footprint','description','accessories')))):
             info=recognition.recognize(vals,refs)
             info['requirements']={k:vals[k] for k in ('tolerance','voltage','power','current','dielectric') if vals.get(k)}
             info['brand']=vals.get('brand','')
@@ -293,6 +364,14 @@ def _read(path,choices=None):
                 if not part and (not info['part'] or lcsc_resolver.normalize(info['part']) in codes):
                     info.update(mode='lcsc' if info['lcsc'] else 'review',part='',
                                 reason='Требуется MPN для '+info['lcsc'] if info['lcsc'] else 'Уточните код LCSC или артикул')
+            if uncertain:
+                # A descriptive cell is not a model. Retain the source for manual review.
+                info.update(source_mpn=part,mode='review',part='',query='',
+                            reason='Уточните артикул из поля MPN. Комментарии не отправляются поставщикам.')
+                base=re.fullmatch(r'(.+?)\s+\([^()]+\)',part)
+                if base and MPN.fullmatch(base[1]) and base[1].casefold()==info['value'].casefold():
+                    info['proposal']=base[1].upper()
+                part=''
             part=part or info['part']
             if info['mode']=='value' and part in (choices or {}):
                 part=choices[part].strip().upper()
@@ -302,6 +381,8 @@ def _read(path,choices=None):
                 else:info.update(mode='review',part='',reason='Артикул из Value снят при проверке')
             if not part:
                 key=recognition.token(info)
+                if info.get('source_mpn'):
+                    key='BOM-'+hashlib.sha256((key+'|'+info['source_mpn']).encode()).hexdigest()[:12].upper()
                 if dedicated or codes or info['requirements']:
                     suffix=','.join(sorted(codes)) if codes and not conflict and not issues else '|'.join(sorted(codes)+dedicated)
                     suffix+='|'+repr(sorted(info['requirements'].items()))
@@ -320,7 +401,7 @@ def _read(path,choices=None):
             raise ValueError(f'Строка {n} — сохраните числовой MPN текстом')
         mpn=part.upper()
         if not MPN.fullmatch(mpn) and not (info and not info['part']):
-            raise ValueError(f'Строка {n} — проверьте MPN, нужен один артикул с цифрой без пробелов')
+            raise ValueError(f'Строка {n} — проверьте MPN, нужен один артикул производителя с цифрой')
         per=_integer(vals.get('per') or (str(len(refs)) if refs else ''),f'Строка {n}, количество')
         reserve=_integer(vals.get('reserve') or ('' if legacy else '0'),f'Строка {n}, запас',0)
         brand=vals.get('brand','')
@@ -338,16 +419,21 @@ def _read(path,choices=None):
         rec=grouped.setdefault(mpn,dict(row=n,source_rows=[],refs='',spec=spec,mpn=mpn,brand=brand,
             alternatives=[],issues=[],notes=[],per_board=0,reserve=0))
         if info:
-            old=rec.setdefault('recognition',info)
+            # Retain the original LCSC on each line for the cross-line consistency check.
+            old=rec.setdefault('recognition',info.copy())
             if old.get('lcsc') and info.get('lcsc') and old['lcsc']!=info['lcsc']:
                 issues.append('Один артикул указан с разными кодами LCSC')
             if info.get('lcsc') and not old.get('lcsc'):old['lcsc']=info['lcsc']
             if old['footprint']!=info['footprint']:
-                issues.append('Один артикул указан с разными посадочными местами')
-            if old['value']!=info['value'] or old['attrs']!=info['attrs']:
-                issues.append('Один артикул указан с разными значениями или параметрами')
+                issues.append(FOOTPRINT_ISSUE)
+            variants.setdefault(mpn,[]).append(info)
+            footprints.setdefault(mpn,{}).setdefault(info['footprint'],[]).append(', '.join(refs) or f'Строка {n}')
+            source=' · '.join(v for v in (vals.get('description'),vals.get('accessories')) if v)
+            if source:
+                info['source_description']=source[:500]
+                old.setdefault('source_description',info['source_description'])
             rec['spec']=' | '.join(filter(None,[mpn if info['part'] else '',info['value'],info['footprint'],info['attrs'],
-                                               old.get('lcsc') if old.get('lcsc')!=info['value'] else ''])) or mpn
+                                               old.get('lcsc') if old.get('lcsc')!=info['value'] else '',info.get('source_description'),info.get('source_mpn')])) or mpn
         if brand and rec['brand']:
             from lookup import brand_key
             if brand_key(brand)!=brand_key(rec['brand']):
@@ -382,10 +468,33 @@ def _read(path,choices=None):
     if not items:
         raise ValueError('Нет строк для закупки после исключения DNP')
     for item in items:
+        group=variants.get(item['mpn'],[])
+        if len(group)>1:
+            if not _equivalent_values(group):
+                item['issues'].append('Один артикул указан с разными значениями или параметрами')
+            spellings=list(dict.fromkeys(' '.join(filter(None,[x['value'],x['attrs']])) for x in group))
+            if len(spellings)>1:
+                item['recognition']['values']=spellings
+                item['notes'].append('Разные записи Value по одному артикулу')
+            places=footprints[item['mpn']]
+            if len(places)>1:
+                item['recognition']['footprints']=[dict(refs=', '.join(refs),name=name) for name,refs in places.items()]
+            if len(spellings)>1 or len(places)>1:
+                labels=[' / '.join(spellings),' / '.join(places),group[0].get('lcsc'),group[0].get('source_description'),group[0].get('source_mpn')]
+                item['spec']=' | '.join(filter(None,labels)) or item['mpn']
+            if (set(item['issues'])=={FOOTPRINT_ISSUE} and _same_code(group) and all(places)
+                    and all(x['mode']=='mpn' for x in group)):
+                # A review applies to these exact placements only. Recompute on import.
+                details=(item['mpn'],item['brand'],group[0]['lcsc'],places,spellings)
+                key='CHECK:'+hashlib.sha256(repr(details).encode()).hexdigest()
+                item['review_key']=key
+                if (choices or {}).get(key)==item['mpn']:
+                    item['issues'].clear()
+                    item['notes'].append('Посадочные места проверены при импорте')
         item['base']=item['per_board']*boards
         item['requested']=item['base']+item['reserve']
         item['issues']=list(dict.fromkeys(item['issues']))
-    return dict(sheet=name,boards=boards,positions=len(items),rows=items,skipped=skipped,
+    return dict(sheet=name,boards=boards,positions=len(items),rows=items,skipped=skipped,quantity_header=quantity_header,reference_headers=ref_fields,
         totals={k:sum(r[k] for r in items) for k in ('per_board','base','reserve','requested')},
         blocked=[i for r in items if r['issues'] for i in r['source_rows']])
 

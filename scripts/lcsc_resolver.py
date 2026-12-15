@@ -1,5 +1,6 @@
 """Resolve one public LCSC identifier to a manufacturer model. No BOM upload."""
 import json
+import recognition
 import re
 import sqlite3
 import threading
@@ -12,7 +13,7 @@ from urllib.error import HTTPError
 
 TTL=30*24*60*60
 _CODE=re.compile(r'C[1-9][0-9]{0,9}')
-_MODEL=re.compile(r'(?=.*[0-9])[A-Z0-9][A-Z0-9_./+,\[\]()#@-]{1,99}')
+_MODEL=recognition.MODEL
 _start={}
 _lock=threading.Lock()
 _sources={'LCSC':'https://wmsc.lcsc.com/ftps/wm/product/detail?productCode={}',
@@ -46,7 +47,8 @@ def _read(source,code):
         raise
 
 def _record(code,model,brand,package,source):
-    if not isinstance(model,str) or not _MODEL.fullmatch(model.strip().upper()) or normalize(model):
+    if isinstance(model,str):model=recognition.model_text(model).upper()
+    if not isinstance(model,str) or not model.isascii() or not model[:1].isalnum() or not _MODEL.fullmatch(model) or normalize(model):
         raise ValueError('Неподдерживаемый артикул поставщика')
     if source not in _sources:raise ValueError('Неизвестный источник')
     def clean(x):

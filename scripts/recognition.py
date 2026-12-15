@@ -3,13 +3,23 @@ import re,hashlib
 from decimal import Decimal
 from urllib.parse import urljoin
 
-NAMES={'R':'Резистор','C':'Конденсатор','L':'Дроссель','D':'Диод','Q':'Транзистор','U':'Микросхема','J':'Разъём','RV':'Потенциометр','LED':'Светодиод','FB':'Ферритовая бусина'}
+NAMES={'R':'Резистор','C':'Конденсатор','L':'Дроссель','D':'Диод','Q':'Транзистор','U':'Микросхема','J':'Разъём','RV':'Потенциометр','LED':'Светодиод','FB':'Ферритовая бусина','SW':'Кнопка или переключатель','F':'Предохранитель'}
 PREFIX={'VD':'D','VT':'Q','DA':'U','DD':'U','HL':'LED','XP':'J','XS':'J'}
 CHECK={'R':'Сверьте допуск, мощность и рабочее напряжение','C':'Сверьте тип, напряжение, диэлектрик и допуск',
        'L':'Сверьте ток насыщения, нагрев, DCR и габариты','D':'Сверьте тип, полярность, напряжение и ток',
        'Q':'Сверьте тип, распиновку, напряжение и ток'}
 CODE=re.compile(r'(?=.*[0-9])[\w./+,\[\]()#@-]{2,100}')
+# Keep Value detection conservative. Explicit manufacturer codes can also
+# contain a series prefix, a spaced pitch designation, or a packaging suffix.
+MODEL=re.compile(r'(?=.{2,100}\Z)(?=.*[0-9])(?:[\w./+,\[\]()#@-]+|'
+                 r'[A-Za-z][A-Za-z_-]{1,14} [0-9][0-9.,]*(?:/ ?|-)[0-9][\w.,/+()-]*|'
+                 r'(?=[^ ]*\d)[A-Za-z][\w./+,\[\]()#-]+ (?i:TS|TR|T/R|REEL|CT|DKR|TAPE|TRAY|BK|TUBE))')
+
+def model_text(value):
+    return re.sub(r'[ \t\u00a0\u2007\u202f]+',' ',value.strip())
+
 def family(refs,fp):
+    refs=[ref.rsplit(':',1)[-1] for ref in refs]
     marks={re.match(r'[A-Z]+',x.upper())[0] for x in refs if re.match(r'[A-Z]+',x.upper())}
     kinds={PREFIX.get(x,x) for x in marks}
     footprint=fp.split(':')[-1].upper()
@@ -23,7 +33,7 @@ def package(fp):
     m=re.search(r'(?:^|_)((?:SOT|SOD|SOIC|DIP|TO|TSSOP|SSOP|QFN|LQFP|DFN)[-_]?\d+(?:-\d+)?[A-Z]?|DO-214A[A-Z]|SM[ABC])(?=_|$)',name)
     return m[1].replace('_','-') if m else ''
 
-def number(kind,value):
+def number(kind,value,*,with_tail=False):
     raw=value.replace(',','.').replace('µ','u').replace('μ','u')
     raw=re.sub(r'(?i)ом|ohms?|Ω','R',raw)
     if kind=='R':raw=re.sub(r'^[rR](?=\d)','0R',raw)
@@ -35,10 +45,11 @@ def number(kind,value):
     if not m or (m[3] and (not m[2] or '.' in m[1])):return None
     if kind!='R' and not (m[2] or m[4]):return None
     if m[2]=='R' and m[4]:return None
-    if m[5].strip() and re.match(r'^[a-zA-Zа-яА-Я]',m[5].strip()) and not re.match(r'(?i)^(?:X[567][RS]|C0G|NP0|Y5V|Z5U|NPO|SMD|MLCC|DCR|THT)\b',m[5].strip()):return None
+    if m[5].strip() and re.match(r'^[a-zA-Zа-яА-Я]',m[5].strip()) and not re.match(r'(?i)^(?:X[567][RS]|C0G|NP0|Y5V|Z5U|NPO|SMD|MLCC|DCR|THT|ISAT|IRMS)\b',m[5].strip()):return None
     if kind=='R' and not (m[2] or m[4]) and re.match(r'^\s*\d*[VВWАA]',m[5]):return None
     scale={'':0,'r':0,'R':0,'K':3,'k':3,'G':9,'M':6,'m':-3,'p':-12,'P':-12,'n':-9,'u':-6}
-    return Decimal(m[1]+('.'+m[3] if m[3] else ''))*(Decimal(10)**scale[m[2]])
+    nominal=Decimal(m[1]+('.'+m[3] if m[3] else ''))*(Decimal(10)**scale[m[2]])
+    return (nominal,m[5]) if with_tail else nominal
 
 def label(kind,x):
     for power,suffix in {'R':[(6,'МОм'),(3,'кОм'),(0,'Ом'),(-3,'мОм')],
@@ -112,7 +123,7 @@ def candidates(info):
     for a in doc.select('.table-list__item a.product-preview__title'):
         desc=l.clean(a.parent.select_one('.product-preview__code'))
         mpn=(a.get('title') or l.clean(a)).strip().upper()
-        if not CODE.fullmatch(mpn) or mpn.startswith(('-','+','@')):continue
+        if not MODEL.fullmatch(mpn) or mpn.startswith(('-','+','@')):continue
         if family in ('R','C','L'):
             facts=l.specs(desc)
             unit={'R':'ohm','C':'F','L':'H'}[family]

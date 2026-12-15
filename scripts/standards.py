@@ -50,7 +50,7 @@ def signature(x):
     return json.dumps([family,nominal,package,sorted(known),clean(x.get('brand','')).upper()],ensure_ascii=False)
 
 def valid_code(code):
-    return (isinstance(code,str) and recognition.CODE.fullmatch(code) and not code.startswith(('+','-','@'))
+    return (isinstance(code,str) and recognition.MODEL.fullmatch(code) and not code.startswith(('+','-','@'))
             and not re.fullmatch(r'C\d{4,}|BOM-[A-F0-9]{12}',code,re.I))
 def company_name(s):
     if not isinstance(s,str) or not 1<=len(clean(s))<=70:raise ValueError('Укажите название компании до 70 символов')
