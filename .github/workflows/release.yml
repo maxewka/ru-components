@@ -1,0 +1,95 @@
+name: Skill · tests and release
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --only-binary=:all: -r requirements.txt
+      - run: python -B -m unittest discover -s scripts
+      - run: python -B tools/package.py
+      - name: Record SHA-256
+        id: digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(dist/*.zip)
+          [[ "${#files[@]}" == 1 ]]
+          sha=$(sha256sum "${files[0]}" | cut -d' ' -f1)
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "${files[0]} · SHA-256 $sha" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: ru-components-${{ github.run_attempt }}
+          path: dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'maxewka/ru-components'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency: release-ru-components
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact }}
+          merge-multiple: true
+          path: release
+      - name: Publish verified ZIP
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED: ${{ needs.package.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${tag#v}"
+          file="release/ru-components-$version.zip"
+          printf '%s  %s\n' "$EXPECTED" "$file" | sha256sum --check
+          repo="repos/$GH_REPO"
+          [[ "$(gh api "$repo/commits/$tag" --jq .sha)" == "$GITHUB_SHA" ]]
+          latest=$(gh api "$repo/releases/latest" --jq .tag_name)
+          [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$tag" != "$latest" && "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" == "$tag" ]]
+          gh release create "$tag" "$file" --draft --verify-tag --generate-notes --title "ru-components $version"
+          id=$(gh api "$repo/releases?per_page=100" | jq -er --arg tag "$tag" '[.[] | select(.draft and .tag_name==$tag)] | if length==1 then .[0].id else error("Expected one draft") end')
+          check_asset() {
+            gh api "$repo/releases/$id" | jq -e --arg digest "sha256:$EXPECTED" --arg name "$(basename "$file")" --arg tag "$tag" \
+              '.tag_name==$tag and (.assets | length)==1 and .assets[0].name==$name and .assets[0].state=="uploaded" and .assets[0].digest==$digest'
+          }
+          check_asset
+          gh api -X PATCH "$repo/releases/$id" -F draft=false -f make_latest=true --silent
+          check_asset
+          [[ "$(gh api "$repo/releases/latest" --jq .tag_name)" == "$tag" ]]
+          echo "Published $tag · SHA-256 $EXPECTED" >> "$GITHUB_STEP_SUMMARY"
