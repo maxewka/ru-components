@@ -1,0 +1,5 @@
+﻿"Refs","Value","Footprint","Qty","DNP"
+"R1, R2","4k7","Resistor_SMD:R_0603_1608Metric","2",""
+"C1","100nF 16V X7R","Capacitor_SMD:C_0603_1608Metric","1",""
+"U1","LM358D","Package_SO:SOIC-8_3.9x4.9mm_P1.27mm","1",""
+"R3","0R","Resistor_SMD:R_0402_1005Metric","1","DNP"
